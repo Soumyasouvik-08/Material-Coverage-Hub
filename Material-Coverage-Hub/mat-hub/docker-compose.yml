@@ -1,0 +1,146 @@
+# Production stack sized for: 4 vCPU / 8 GB RAM / 100 GB SSD, Ubuntu 22.04/24.04 or RHEL 9 + Docker,
+# MongoDB Community 7, HTTPS on 443.  See README "Production deployment".
+#
+#   memory budget (limits, not reservations):  mongo 3.0 GB + api 2.0 GB + web 0.25 GB + backup 0.25 GB = 5.5 GB
+#   -> leaves ~2.5 GB for the OS, Docker and the page cache.   CPU: mongo 1.5, api 2.0, web 0.5, backup 0.5.
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }        # caps container logs at 30 MB each
+
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    command:
+      - mongod
+      - --wiredTigerCacheSizeGB=2                      # default would be ~3.5 GB; leave room for the API
+      - --wiredTigerCollectionBlockCompressor=zstd
+      - --maxConns=200
+      - --slowms=200
+      - --setParameter=diagnosticDataCollectionEnabled=false
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env}
+      MONGO_INITDB_DATABASE: ${MONGO_DB:-material_hub}
+      MONGO_DB: ${MONGO_DB:-material_hub}
+      MONGO_APP_USER: ${MONGO_APP_USER:-mathub}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?set MONGO_APP_PASSWORD in .env}
+    volumes:
+      - mongo-data:/data/db
+      - ./deploy/mongo/10-create-app-user.sh:/docker-entrypoint-initdb.d/10-create-app-user.sh:ro,z
+    mem_limit: 3g
+    cpus: 1.5
+    ulimits: { nofile: { soft: 64000, hard: 64000 } }
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' | grep -q 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      start_period: 40s
+    logging: *logging
+    networks: [backend]                                # no published port: reachable only by api + backup
+
+  api:
+    build: ./backend
+    restart: unless-stopped
+    depends_on:
+      mongo: { condition: service_healthy }
+    # no env_file on purpose: the API never receives the MongoDB root password. Optional settings below are passed
+    # through only when they are set in .env.
+    environment:
+      - APP_ENV=production
+      - JWT_SECRET
+      - ADMIN_EMAIL
+      - ADMIN_PASSWORD
+      - ALLOW_LOCAL_LOGIN
+      - ACCESS_TTL_MIN
+      - REFRESH_TTL_DAYS
+      - OIDC_ISSUER
+      - OIDC_CLIENT_ID
+      - OIDC_CLIENT_SECRET
+      - SSO_GROUPS_CLAIM
+      - SSO_ROLE_MAP
+      - SSO_DEFAULT_ROLE
+      - SSO_ALLOWED_DOMAINS
+      - SAML_SP_ENTITY_ID
+      - SAML_IDP_ENTITY_ID
+      - SAML_IDP_SSO_URL
+      - SAML_IDP_X509_CERT
+      - SAML_ATTR_EMAIL
+      - SAML_ATTR_NAME
+      - SAML_ATTR_GROUPS
+      - CARRIER_API_KEYS
+      - MONGO_URI=mongodb://${MONGO_APP_USER:-mathub}:${MONGO_APP_PASSWORD}@mongo:27017/${MONGO_DB:-material_hub}
+      - MONGO_DB=${MONGO_DB:-material_hub}
+      - MONGO_MAX_POOL=30
+      - CORS_ORIGINS=https://${DOMAIN:?set DOMAIN in .env}
+      - FRONTEND_URL=https://${DOMAIN}
+      - OIDC_REDIRECT_URI=https://${DOMAIN}/api/auth/oidc/callback
+      - SAML_SP_ACS_URL=https://${DOMAIN}/api/auth/saml/acs
+      - MAX_UPLOAD_MB=100
+      - TZ=${TZ:-UTC}
+    mem_limit: 2g
+    cpus: 2.0
+    read_only: true
+    tmpfs: ["/tmp:size=256m"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=4).status==200 else 1)"]
+      interval: 20s
+      timeout: 6s
+      retries: 5
+      start_period: 30s
+    logging: *logging
+    networks: [backend, frontend]
+
+  web:
+    build: { context: ., dockerfile: deploy/web.Dockerfile }
+    restart: unless-stopped
+    depends_on:
+      api: { condition: service_healthy }
+    environment:
+      SERVER_NAME: ${DOMAIN}
+    ports:
+      - "80:80"                                        # only redirects to HTTPS
+      - "443:443"
+    volumes:
+      - ${TLS_DIR:-./certs}:/etc/nginx/certs:ro,z      # fullchain.pem + privkey.pem
+    mem_limit: 256m
+    cpus: 0.5
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1/healthz | grep -q ok"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    logging: *logging
+    networks: [frontend]
+
+  backup:
+    build: ./deploy/backup
+    restart: unless-stopped
+    depends_on:
+      mongo: { condition: service_healthy }
+    environment:
+      MONGO_URI: mongodb://${MONGO_APP_USER:-mathub}:${MONGO_APP_PASSWORD}@mongo:27017/${MONGO_DB:-material_hub}
+      MONGO_DB: ${MONGO_DB:-material_hub}
+      BACKUP_RETENTION: ${BACKUP_RETENTION:-30}        # daily copies kept
+      BACKUP_TIME: ${BACKUP_TIME:-02:30}               # container time (set TZ to change the zone)
+      BACKUP_MIN_FREE_GB: ${BACKUP_MIN_FREE_GB:-5}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${BACKUP_DIR:-/srv/mat-hub/backups}:/backups:z # mount the 50-100 GB backup disk here
+    mem_limit: 256m
+    cpus: 0.5
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    networks: [backend]
+
+networks:
+  backend: { internal: true }                          # mongo is unreachable from outside Docker
+  frontend: {}
+
+volumes:
+  mongo-data:
